@@ -51,7 +51,7 @@ async def predict(file: UploadFile = File(...), x_api_key: str | None = Header(d
     try:
         img = Image.open(io.BytesIO(data)).convert("RGB")
     except Exception:
-        raise HTTPException(400, "not a valid image")
+        raise HTTPException(500, "not a valid image")
     with torch.no_grad():
         # 和作业一样：原图 + 左右翻转各算一次特征，相加后再归一化
         batch = torch.stack([preprocess(img), preprocess(ImageOps.mirror(img))])
