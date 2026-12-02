@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+python-multipart
+open_clip_torch
+pillow
+numpy
+cos-python-sdk-v5
