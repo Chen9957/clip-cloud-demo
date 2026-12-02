@@ -2,3 +2,4 @@ venv/
 .env
 model/*.npy
 __pycache__/
+.pytest_cache/
