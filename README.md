@@ -2,7 +2,7 @@
 
 A CLIP image-classification API (20 classes of animals and objects) built from my FIT5215 Deep Learning coursework, packaged as a FastAPI service, deployed on an **Azure** Linux VM behind a network security group and run by systemd, with tests on GitHub Actions.
 
-> Status: local service, tests, CI, the cloud deployment and model storage in Azure Blob are done and verified. Monitoring alarms and the load test are next — those rows are marked *(next)*.
+> Status: local service, tests, CI, the cloud deployment, model storage in Azure Blob, a CPU alert and a load test are done and verified on the real server.
 
 ## What it does
 
@@ -61,6 +61,9 @@ client ──► Azure NSG (inbound: 22 SSH, 8000 API; everything else denied)
               │
               ├── API key in /etc/clip-api.env (root-only, not in Git)
               └── auto-shutdown 23:00 (UTC+8) to save credit
+
+Azure Monitor: alert clip-vm-cpu-high (avg CPU > 80% over 5 min) ──► email
+GitHub Actions: ci.yml (tests on every push), health-check.yml (GET /health from outside Azure)
 ```
 
 | Component | Why |
@@ -71,6 +74,8 @@ client ──► Azure NSG (inbound: 22 SSH, 8000 API; everything else denied)
 | API key on `/predict` | Stops anyone who finds the IP from using up the CPU |
 | Blob Storage + managed identity | The model file lives outside the VM, so a new VM can pull it. The VM gets a short-lived token from the Azure metadata service, so no storage key is stored anywhere; its role is *Storage Blob Data Reader*, so it can read but not write |
 | CPU-only, pinned PyTorch | The server has no GPU; pinning keeps the server, CI and my laptop on the same versions |
+| Azure Monitor CPU alert | Emails me when average CPU stays above 80% for 5 minutes, i.e. the server is saturated |
+| External health check | GitHub's servers call `/health` from outside Azure, which catches "VM up but service unreachable" — the case a CPU alert cannot see |
 | Auto-shutdown | The VM stops every night; systemd brings the service back when it is started again |
 
 Server setup, in the order I did it:
@@ -110,7 +115,8 @@ curl localhost:8000/health
 | Model file pulled from Blob Storage with the managed identity | ✅ downloaded file has the same MD5 as the original; second run skips |
 | VM identity cannot write to storage | ✅ upload attempt with the VM's token → `403` |
 | Service starts after the local model file is deleted | ✅ systemd pulls it from Blob, `/health` → `text+prototype` |
-| Load test triggers a CPU alarm | *(next)* |
+| Load test: 8 clients × 8 min from Azure Cloud Shell | ✅ 1070 requests, **0 failures** (see below) |
+| CPU alert fires under load and emails me | ✅ fired 03:48:49 UTC (load started 03:40:52; CPU passed 80% in the 03:42 minute) |
 
 ![health check from my browser](docs/screenshots/azure-health.png)
 
@@ -128,9 +134,29 @@ Every push runs the tests on GitHub Actions. To check that it really protects th
 
 ![green → red → green](docs/screenshots/ci-green-red-green.png)
 
-## Load test *(next)*
+## Load test
 
-8 concurrent clients for 8 minutes against the 2-vCPU server: total requests, failures, P50, P99 and peak CPU will be recorded here from the real run.
+`loadtest/load_test.py` (standard library only) — 8 concurrent clients, each sending `POST /predict` with a 224×224 image in a loop for 8 minutes, run from Azure Cloud Shell against the public IP.
+
+| Metric | Result |
+| --- | --- |
+| Requests | 1070, **0 failed** |
+| Throughput | 2.21 requests/s |
+| Latency P50 / P95 / P99 / max | 3618 / 4949 / 5445 / 6353 ms |
+| Server-side inference time (`ms` in the response) | ~450 ms |
+| CPU (1-min average, Azure Monitor) | 0.3% idle → 80% → 99.5% for the rest of the test |
+| CPU alert | fired at 03:48:49 UTC |
+
+What the numbers say:
+
+- **The server is CPU-bound and handles one image at a time.** 1 / 0.45 s ≈ 2.2 requests/s, which is exactly the measured throughput. `predict` is an `async def` that runs CLIP directly, so the event loop is busy for each request and the others queue.
+- **The extra latency is queueing, not slow inference.** With 8 requests always in flight, Little's law gives 8 ÷ 2.21 req/s ≈ 3.6 s per request — the measured P50 is 3618 ms. Each request waits for the ~7 in front of it, then takes ~0.45 s.
+- **No request failed**, so under overload the service slows down instead of crashing.
+- B2ls v2 is a *burstable* VM: it runs at 100% on saved CPU credits. "CPU Credits Remaining" dropped about 1.4 per minute during the test, so a long overload would eventually throttle it to the baseline. A steady production load would need a non-burstable size or more instances.
+
+![load test result](docs/screenshots/loadtest-result.png)
+
+![CPU alert fired; CPU per minute during the test](docs/screenshots/azure-cpu-alert-fired.png)
 
 ## Problems I ran into
 
@@ -168,12 +194,14 @@ Without `prototypes.npy` the service still runs in zero-shot (text-only) mode.
 | `export_prototypes.py` | Builds class prototypes from cached embeddings and sweeps the blend weight |
 | `download_model.py` | Pulls `prototypes.npy` from Azure Blob at start-up with the VM's managed identity (skips if already present; on failure the API still starts in zero-shot mode) |
 | `deploy/clip-api.service` | systemd unit used on the server |
+| `loadtest/load_test.py` | Load test (standard library only): concurrency, duration, P50/P95/P99 |
+| `.github/workflows/health-check.yml` | External `/health` check from GitHub's servers |
 | `test_app.py` | API tests run locally and on GitHub Actions |
 | `.github/workflows/ci.yml` | CI workflow |
 
 ## Next steps
 
-- Azure Monitor alerts on CPU / memory, plus an external `/health` check from GitHub Actions
-- Load test and record P50 / P99
+- Run the external health check on a schedule once the VM runs 24/7 (it is stopped at night now, so a schedule would alert every night)
+- Scale out: a second VM behind a load balancer, or a queue, since one VM tops out at ~2.2 images/s
 - HTTPS (Caddy or nginx with a certificate) instead of plain HTTP on port 8000
 - Restrict SSH (port 22) to my own IP

@@ -1,0 +1,21 @@
+name: health-check
+# External check: GitHub's servers (outside Azure) call /health, so it catches
+# "server is up but the service is down / unreachable" that CPU alarms can't see.
+on:
+  workflow_dispatch:          # run by hand: Actions -> health-check -> Run workflow
+  # schedule:
+  #   - cron: "*/30 * * * *"  # turn on when the VM runs 24/7. It is stopped at night
+  #                           # to save student credit, so a schedule would alert every night.
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: GET /health from outside Azure (3 tries)
+        run: |
+          for i in 1 2 3; do
+            body=$(curl -s --max-time 10 http://52.184.101.64:8000/health) \
+              && echo "$body" | grep -q '"status":"ok"' \
+              && { echo "healthy: $body"; exit 0; }
+            echo "attempt $i failed, retry in 20s"; sleep 20
+          done
+          echo "::error::clip-api /health is not reachable"; exit 1
