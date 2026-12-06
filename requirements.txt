@@ -1,7 +1,13 @@
+# CPU-only PyTorch wheels come from the PyTorch index; everything else from PyPI.
+--extra-index-url https://download.pytorch.org/whl/cpu
+# Pinned together: an unpinned open_clip_torch pulled the newest torch/torchvision
+# (CUDA builds, several GB) and silently replaced torch 2.5.1+cpu on the server.
+torch==2.5.1+cpu
+torchvision==0.20.1+cpu
+open_clip_torch==3.3.0
 fastapi
 uvicorn
 python-multipart
-open_clip_torch
 pillow
 numpy
 cos-python-sdk-v5

@@ -1,22 +1,24 @@
 # clip-cloud-demo
 
-A CLIP image-classification API (20 classes of animals and objects) built from my FIT5215 Deep Learning coursework, packaged as a FastAPI service and being deployed on Tencent Cloud (CVM, COS, security groups, Cloud Monitor), with tests running on GitHub Actions.
+A CLIP image-classification API (20 classes of animals and objects) built from my FIT5215 Deep Learning coursework, packaged as a FastAPI service, deployed on an **Azure** Linux VM behind a network security group and run by systemd, with tests on GitHub Actions.
 
-> Status: the local service, tests and CI are done. The cloud deployment is in progress — sections marked *(in progress)* will be filled in with real results as each step is finished.
+> Status: local service, tests, CI and the cloud deployment are done and verified from the public internet. Object storage for the model file, monitoring alarms and the load test are next — those rows are marked *(next)*.
 
 ## What it does
 
 `POST /predict` takes an image and returns the predicted class, the top 3 classes and the latency.
 
+Real response from the deployed server (public IP, cat photo from the dataset):
+
 ```json
 {
   "label": "cats",
   "top3": [
-    {"label": "cats", "score": 2.952},
-    {"label": "dogs", "score": 1.493},
-    {"label": "lions", "score": 0.884}
+    {"label": "cats", "score": 3.091},
+    {"label": "dogs", "score": 1.386},
+    {"label": "fishes", "score": 1.243}
   ],
-  "ms": 615
+  "ms": 509
 }
 ```
 
@@ -45,41 +47,65 @@ The blend weight from the coursework (0.1825) was tuned for the 3-model ensemble
 
 0.9 ties the best score and keeps some text matching as a fallback for photos that look different from the training data. The weight can be overridden with the `VISUAL_FRACTION` environment variable.
 
-## Architecture *(in progress)*
+## Deployment
 
 ```text
-client ──► security group (port 8000 open; SSH only from my IP)
+client ──► Azure NSG (inbound: 22 SSH, 8000 API; everything else denied)
               │
               ▼
-        CVM (Ubuntu 22.04, 2 vCPU / 4 GB)
-        systemd ─► uvicorn ─► FastAPI app (CLIP ViT-B-16)
-              │                  ▲
-              │                  └── prototypes.npy pulled from COS at start-up
-              ▼
-        Cloud Monitor (CPU / memory alarms)   GitHub Actions (external /health check)
+        Azure VM  clip-vm  (East Asia, Standard B2ls v2: 2 vCPU / 4 GB, Ubuntu 24.04)
+        systemd (clip-api.service) ─► uvicorn ─► FastAPI app (CLIP ViT-B-16, CPU)
+              │
+              ├── API key in /etc/clip-api.env (root-only, not in Git)
+              └── auto-shutdown 23:00 (UTC+8) to save credit
 ```
 
 | Component | Why |
 | --- | --- |
-| CVM + systemd | Restarts the service automatically if it crashes or the server reboots |
-| Security group | Only port 8000 is public; SSH is limited to my own IP |
-| COS (private bucket) | Model files live outside the server, so a new server can pull them; read-only sub-account key |
-| API key on `/predict` | Stops anyone with the IP from using up the CPU |
-| Cloud Monitor + external health check | Catches both "server overloaded" and "service down but server idle" |
+| Azure VM (Azure for Students credit) | A real Linux server reachable from the internet; B2ls v2 has enough memory for CLIP on CPU |
+| Network security group | Only ports 22 and 8000 are open; the default `DenyAllInBound` rule drops everything else |
+| systemd (`deploy/clip-api.service`) | Starts the API on boot and restarts it 5 s after a crash, so it no longer depends on an open SSH window |
+| API key on `/predict` | Stops anyone who finds the IP from using up the CPU |
+| CPU-only, pinned PyTorch | The server has no GPU; pinning keeps the server, CI and my laptop on the same versions |
+| Auto-shutdown | The VM stops every night; systemd brings the service back when it is started again |
 
-## Verified so far
+Server setup, in the order I did it:
+
+```bash
+sudo apt update && sudo apt install -y python3-venv python3-pip git
+git clone https://github.com/Chen9957/clip-cloud-demo.git && cd clip-cloud-demo
+python3 -m venv venv && source venv/bin/activate
+pip install -r requirements.txt        # torch / torchvision / open_clip are pinned, CPU wheels
+# copy model/prototypes.npy from my laptop (it is not in Git):
+#   scp -i clip-vm_key.pem model/prototypes.npy azureuser@<ip>:~/clip-cloud-demo/model/
+sudo cp deploy/clip-api.service /etc/systemd/system/
+echo "API_KEY=$(openssl rand -hex 16)" | sudo tee /etc/clip-api.env && sudo chmod 600 /etc/clip-api.env
+sudo systemctl daemon-reload && sudo systemctl enable --now clip-api
+curl localhost:8000/health
+```
+
+## Verified
 
 | Check | Result |
 | --- | --- |
-| Cat image → `cats` | ✅ |
+| Cat image → `cats` (laptop) | ✅ |
 | PDF upload → `400`, service keeps running | ✅ |
 | Latency on my laptop CPU | ~400 ms per image (~600 ms on the first request after restart) |
 | Unit tests (`pytest`) | 4 passed |
 | CI blocks a broken change | ✅ see below |
-| Security group blocks SSH from other IPs | *(in progress)* |
-| Service recovers after being killed / server reboot | *(in progress)* |
-| Model pulled from COS at start-up | *(in progress)* |
-| Load test triggers a CPU alarm | *(in progress)* |
+| `/health` from the public internet (laptop browser and a phone on 4G) | ✅ `{"status":"ok","mode":"text+prototype"}` |
+| `/predict` from the public internet with the key | ✅ `200`, `cats`, 509 ms on the 2-vCPU VM |
+| `/predict` without the key | ✅ `401 invalid api key` |
+| Service runs under systemd (`active`, `enabled`) | ✅ |
+| Service comes back after the VM is stopped and started | ✅ |
+| Model file pulled from object storage at start-up | *(next)* |
+| Load test triggers a CPU alarm | *(next)* |
+
+![health check from my browser](docs/screenshots/azure-health.png)
+
+![predict 200 and 401 from the public internet](docs/screenshots/azure-predict-401.jpg)
+
+![systemd service active and enabled](docs/screenshots/azure-systemd.jpg)
 
 ### CI catches a broken change
 
@@ -89,16 +115,20 @@ Every push runs the tests on GitHub Actions. To check that it really protects th
 
 ![green → red → green](docs/screenshots/ci-green-red-green.png)
 
-## Load test *(in progress)*
+## Load test *(next)*
 
 8 concurrent clients for 8 minutes against the 2-vCPU server: total requests, failures, P50, P99 and peak CPU will be recorded here from the real run.
 
 ## Problems I ran into
 
-- **`conda activate` did nothing (prompt stayed `(base)`)** → there were two conda installations on the machine, so packages went into `base`, where an old torch failed with `WinError 1114` (`c10.dll`). Fixed by calling the environment's `python.exe` by full path instead of activating it.
+- **API worked on the server but timed out from outside.** I checked it layer by layer: `curl localhost:8000/health` on the VM was fine (the app works), `ufw status` was inactive (no OS firewall), and a phone on 4G also timed out (not my home network). That left the cloud firewall: the NSG rule had **source** port range `8000` instead of `*`. Clients send from random source ports, so nothing matched and `DenyAllInBound` dropped it. Changing the source port range to `*` fixed it.
+- **pip silently replaced the CPU build of PyTorch.** `open_clip_torch` was unpinned, so pip installed its newest version, which wanted the newest torch/torchvision and pulled CUDA builds (several GB of `nvidia-*` packages) on a server with no GPU. Fixed by pinning `torch==2.5.1+cpu`, `torchvision==0.20.1+cpu` and `open_clip_torch==3.3.0` in `requirements.txt` and installing them in one command.
+- **The service stopped whenever my SSH session dropped.** Running uvicorn in the terminal ties it to the session. Moved it to a systemd unit with `Restart=on-failure` and the key in an `EnvironmentFile`.
+- **The first cloud region I tried was blocked.** Azure for Students only allows a few regions per subscription (`RequestDisallowedByAzure`), and the default VM size was not available for the subscription; I used East Asia and B2ls v2.
+- **Tencent Cloud first.** My original plan was Tencent Cloud, but identity verification for a Malaysia-registered account needed a Malaysian-issued document, and the free-tier CVM was sold out for several days, so I moved to Azure for Students.
+- **`conda activate` did nothing (prompt stayed `(base)`)** → there were two conda installations on my laptop, so packages went into `base`, where an old torch failed with `WinError 1114` (`c10.dll`). Fixed by calling the environment's `python.exe` by full path instead of activating it.
 - **Accuracy dropped when copying the coursework settings** → the blend weight was tuned for a different setup; re-sweeping it on the validation set raised accuracy from 95.77% to 98.94%.
 - **Model download would never run on the server** → the download script skipped if `classes.json` existed, but that file is committed to Git. Changed the check to `prototypes.npy`.
-- **Tencent Cloud identity verification rejected my passport** → an account registered in Malaysia needs a document issued by the Malaysian government.
 
 ## Run locally
 
@@ -106,8 +136,7 @@ Every push runs the tests on GitHub Actions. To check that it really protects th
 # Windows, Anaconda Prompt
 conda create -n clipapi python=3.10 -y
 set PY=<path to the clipapi env>\python.exe
-%PY% -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
-%PY% -m pip install -r requirements.txt pytest httpx
+%PY% -m pip install -r requirements.txt pytest httpx   # CPU torch comes from the PyTorch index
 
 %PY% export_prototypes.py              # build model/prototypes.npy from the cached embeddings
 %PY% -m pytest -q                      # 4 tests
@@ -124,12 +153,15 @@ Without `prototypes.npy` the service still runs in zero-shot (text-only) mode.
 | `app.py` | FastAPI service |
 | `common.py` | Class names, prompts and scoring shared by the app and the export script |
 | `export_prototypes.py` | Builds class prototypes from cached embeddings and sweeps the blend weight |
-| `download_model.py` | Pulls model files from COS at start-up (skips if already present) |
+| `download_model.py` | Pulls model files from object storage at start-up (skips if already present) — currently Tencent COS, moving to Azure Blob |
+| `deploy/clip-api.service` | systemd unit used on the server |
 | `test_app.py` | API tests run locally and on GitHub Actions |
 | `.github/workflows/ci.yml` | CI workflow |
 
 ## Next steps
 
-- Replace the fixed COS key with a CAM role on the CVM (temporary credentials, no key on disk)
-- Send logs to Tencent Cloud Log Service
-- Put a load balancer in front and run two instances
+- Store `prototypes.npy` in Azure Blob Storage and pull it at start-up with a managed identity (no key on disk)
+- Azure Monitor alerts on CPU / memory, plus an external `/health` check from GitHub Actions
+- Load test and record P50 / P99
+- HTTPS (Caddy or nginx with a certificate) instead of plain HTTP on port 8000
+- Restrict SSH (port 22) to my own IP
