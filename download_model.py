@@ -1,30 +1,66 @@
+"""Pull model/prototypes.npy from Azure Blob Storage before the API starts.
+
+Auth uses the VM's managed identity: the VM asks the Azure metadata service
+(169.254.169.254, only reachable from inside the VM) for a short-lived token,
+so no storage key or password is stored on the server or in Git.
+The identity only has the "Storage Blob Data Reader" role on this storage account.
+
+Env:
+  AZURE_STORAGE_ACCOUNT    storage account name (required to download)
+  AZURE_STORAGE_CONTAINER  container name, default "models"
+  FORCE_DOWNLOAD=1         download even if the file is already here
+
+classes.json is committed to Git, so only prototypes.npy is downloaded.
+If the download fails the service still starts, in zero-shot (text-only) mode.
+"""
+import json
 import os
-from qcloud_cos import CosConfig, CosS3Client
+import sys
+import urllib.request
 
-os.makedirs("model", exist_ok=True)
-force = os.getenv("FORCE_DOWNLOAD") == "1"
-names = ["classes.json", "prototypes.npy"]
+MODEL_DIR = os.getenv("MODEL_DIR", "./model")
+TARGET = os.path.join(MODEL_DIR, "prototypes.npy")
+TOKEN_URL = ("http://169.254.169.254/metadata/identity/oauth2/token"
+             "?api-version=2018-02-01&resource=https://storage.azure.com/")
 
-if not force and os.path.exists("model/prototypes.npy"):
-    # 本地已经有原型：跳过下载，COS 暂时连不上也不影响服务重启
-    # （classes.json 已经在 GitHub 里，所以要看 prototypes.npy 在不在）
-    print("model files already present, skip download")
-    raise SystemExit(0)
 
-cfg = CosConfig(
-    Region=os.environ["COS_REGION"],
-    SecretId=os.environ["COS_SECRET_ID"],
-    SecretKey=os.environ["COS_SECRET_KEY"],
-)
-client = CosS3Client(cfg)
-bucket = os.environ["COS_BUCKET"]
+def get_token():
+    req = urllib.request.Request(TOKEN_URL, headers={"Metadata": "true"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.load(r)["access_token"]
 
-for name in names:
+
+def main():
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    if os.getenv("FORCE_DOWNLOAD") != "1" and os.path.exists(TARGET):
+        print("prototypes.npy already present, skip download")
+        return 0
+
+    account = os.getenv("AZURE_STORAGE_ACCOUNT")
+    if not account:
+        print("AZURE_STORAGE_ACCOUNT not set, skip download (zero-shot mode if no prototypes)")
+        return 0
+    container = os.getenv("AZURE_STORAGE_CONTAINER", "models")
+    url = f"https://{account}.blob.core.windows.net/{container}/prototypes.npy"
+
     try:
-        client.download_file(Bucket=bucket, Key=f"model/{name}", DestFilePath=f"model/{name}")
-        print("downloaded", name)
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {get_token()}",
+            "x-ms-version": "2021-08-06",
+        })
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = r.read()
     except Exception as e:
-        if name == "prototypes.npy":
-            print("prototypes.npy not found, will run in zero-shot mode:", e)
-        else:
-            raise  # 没有类别名，服务没法工作，直接报错退出
+        print(f"download failed, service will run in zero-shot mode: {e}", file=sys.stderr)
+        return 1
+
+    tmp = TARGET + ".part"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, TARGET)   # write to a temp file first so a half-download is never loaded
+    print(f"downloaded prototypes.npy from {url} ({len(data)} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

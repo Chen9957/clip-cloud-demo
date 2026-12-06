@@ -10,4 +10,3 @@ uvicorn
 python-multipart
 pillow
 numpy
-cos-python-sdk-v5

@@ -2,7 +2,7 @@
 
 A CLIP image-classification API (20 classes of animals and objects) built from my FIT5215 Deep Learning coursework, packaged as a FastAPI service, deployed on an **Azure** Linux VM behind a network security group and run by systemd, with tests on GitHub Actions.
 
-> Status: local service, tests, CI and the cloud deployment are done and verified from the public internet. Object storage for the model file, monitoring alarms and the load test are next — those rows are marked *(next)*.
+> Status: local service, tests, CI, the cloud deployment and model storage in Azure Blob are done and verified. Monitoring alarms and the load test are next — those rows are marked *(next)*.
 
 ## What it does
 
@@ -54,7 +54,10 @@ client ──► Azure NSG (inbound: 22 SSH, 8000 API; everything else denied)
               │
               ▼
         Azure VM  clip-vm  (East Asia, Standard B2ls v2: 2 vCPU / 4 GB, Ubuntu 24.04)
-        systemd (clip-api.service) ─► uvicorn ─► FastAPI app (CLIP ViT-B-16, CPU)
+        systemd (clip-api.service)
+          ├─ ExecStartPre: download_model.py ──► Azure Blob  clipmodel9957/models/prototypes.npy
+          │                 (managed identity, read-only role, no key on disk)
+          └─ ExecStart:    uvicorn ─► FastAPI app (CLIP ViT-B-16, CPU)
               │
               ├── API key in /etc/clip-api.env (root-only, not in Git)
               └── auto-shutdown 23:00 (UTC+8) to save credit
@@ -66,6 +69,7 @@ client ──► Azure NSG (inbound: 22 SSH, 8000 API; everything else denied)
 | Network security group | Only ports 22 and 8000 are open; the default `DenyAllInBound` rule drops everything else |
 | systemd (`deploy/clip-api.service`) | Starts the API on boot and restarts it 5 s after a crash, so it no longer depends on an open SSH window |
 | API key on `/predict` | Stops anyone who finds the IP from using up the CPU |
+| Blob Storage + managed identity | The model file lives outside the VM, so a new VM can pull it. The VM gets a short-lived token from the Azure metadata service, so no storage key is stored anywhere; its role is *Storage Blob Data Reader*, so it can read but not write |
 | CPU-only, pinned PyTorch | The server has no GPU; pinning keeps the server, CI and my laptop on the same versions |
 | Auto-shutdown | The VM stops every night; systemd brings the service back when it is started again |
 
@@ -76,8 +80,13 @@ sudo apt update && sudo apt install -y python3-venv python3-pip git
 git clone https://github.com/Chen9957/clip-cloud-demo.git && cd clip-cloud-demo
 python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt        # torch / torchvision / open_clip are pinned, CPU wheels
-# copy model/prototypes.npy from my laptop (it is not in Git):
-#   scp -i clip-vm_key.pem model/prototypes.npy azureuser@<ip>:~/clip-cloud-demo/model/
+# prototypes.npy is not in Git; systemd pulls it from Blob Storage before starting (download_model.py).
+# One-off cloud setup (Azure Cloud Shell):
+#   az storage account create -n clipmodel9957 -g clip-rg -l eastasia --sku Standard_LRS --allow-blob-public-access false
+#   az storage container create --account-name clipmodel9957 -n models
+#   az vm identity assign -g clip-rg -n clip-vm
+#   az role assignment create --assignee-object-id <vm principalId> --assignee-principal-type ServicePrincipal \
+#       --role "Storage Blob Data Reader" --scope <storage account id>
 sudo cp deploy/clip-api.service /etc/systemd/system/
 echo "API_KEY=$(openssl rand -hex 16)" | sudo tee /etc/clip-api.env && sudo chmod 600 /etc/clip-api.env
 sudo systemctl daemon-reload && sudo systemctl enable --now clip-api
@@ -98,7 +107,9 @@ curl localhost:8000/health
 | `/predict` without the key | ✅ `401 invalid api key` |
 | Service runs under systemd (`active`, `enabled`) | ✅ |
 | Service comes back after the VM is stopped and started | ✅ |
-| Model file pulled from object storage at start-up | *(next)* |
+| Model file pulled from Blob Storage with the managed identity | ✅ downloaded file has the same MD5 as the original; second run skips |
+| VM identity cannot write to storage | ✅ upload attempt with the VM's token → `403` |
+| Service starts after the local model file is deleted | ✅ systemd pulls it from Blob, `/health` → `text+prototype` |
 | Load test triggers a CPU alarm | *(next)* |
 
 ![health check from my browser](docs/screenshots/azure-health.png)
@@ -106,6 +117,8 @@ curl localhost:8000/health
 ![predict 200 and 401 from the public internet](docs/screenshots/azure-predict-401.jpg)
 
 ![systemd service active and enabled](docs/screenshots/azure-systemd.jpg)
+
+![model pulled from Blob with the managed identity; write refused with 403](docs/screenshots/azure-blob-managed-identity.jpg)
 
 ### CI catches a broken change
 
@@ -153,14 +166,13 @@ Without `prototypes.npy` the service still runs in zero-shot (text-only) mode.
 | `app.py` | FastAPI service |
 | `common.py` | Class names, prompts and scoring shared by the app and the export script |
 | `export_prototypes.py` | Builds class prototypes from cached embeddings and sweeps the blend weight |
-| `download_model.py` | Pulls model files from object storage at start-up (skips if already present) — currently Tencent COS, moving to Azure Blob |
+| `download_model.py` | Pulls `prototypes.npy` from Azure Blob at start-up with the VM's managed identity (skips if already present; on failure the API still starts in zero-shot mode) |
 | `deploy/clip-api.service` | systemd unit used on the server |
 | `test_app.py` | API tests run locally and on GitHub Actions |
 | `.github/workflows/ci.yml` | CI workflow |
 
 ## Next steps
 
-- Store `prototypes.npy` in Azure Blob Storage and pull it at start-up with a managed identity (no key on disk)
 - Azure Monitor alerts on CPU / memory, plus an external `/health` check from GitHub Actions
 - Load test and record P50 / P99
 - HTTPS (Caddy or nginx with a certificate) instead of plain HTTP on port 8000

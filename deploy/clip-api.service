@@ -10,6 +10,11 @@ Wants=network-online.target
 User=azureuser
 WorkingDirectory=/home/azureuser/clip-cloud-demo
 EnvironmentFile=/etc/clip-api.env
+# Model file comes from Azure Blob via the VM's managed identity (no storage key on disk)
+Environment=AZURE_STORAGE_ACCOUNT=clipmodel9957
+Environment=AZURE_STORAGE_CONTAINER=models
+# "-" = if the download fails, still start the API (zero-shot mode) instead of staying down
+ExecStartPre=-/home/azureuser/clip-cloud-demo/venv/bin/python download_model.py
 ExecStart=/home/azureuser/clip-cloud-demo/venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 8000
 Restart=on-failure
 RestartSec=5
