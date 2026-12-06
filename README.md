@@ -116,6 +116,7 @@ curl localhost:8000/health
 | VM identity cannot write to storage | ✅ upload attempt with the VM's token → `403` |
 | Service starts after the local model file is deleted | ✅ systemd pulls it from Blob, `/health` → `text+prototype` |
 | Load test: 8 clients × 8 min from Azure Cloud Shell | ✅ 1070 requests, **0 failures** (see below) |
+| External health check from GitHub's servers (`health-check.yml`, run by hand) | ✅ green in 7 s |
 | CPU alert fires under load and emails me | ✅ fired 03:48:49 UTC (load started 03:40:52; CPU passed 80% in the 03:42 minute) |
 
 ![health check from my browser](docs/screenshots/azure-health.png)
@@ -157,6 +158,8 @@ What the numbers say:
 ![load test result](docs/screenshots/loadtest-result.png)
 
 ![CPU alert fired; CPU per minute during the test](docs/screenshots/azure-cpu-alert-fired.png)
+
+![external health check from GitHub Actions](docs/screenshots/github-health-check.png)
 
 ## Problems I ran into
 
